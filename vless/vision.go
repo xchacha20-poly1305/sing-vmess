@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
 	"io"
 	"math/big"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/sagernet/sing-vmess/vless/encryption"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -57,6 +59,7 @@ type VisionConn struct {
 	input        *bytes.Reader
 	rawInput     *bytes.Buffer
 	netConn      net.Conn
+	xorRecords   *visionTLSRecords
 	logger       logger.Logger
 
 	userUUID               [16]byte
@@ -87,11 +90,22 @@ func NewVisionConn(conn net.Conn, tlsConn net.Conn, userUUID [16]byte, logger lo
 		reflectType    reflect.Type
 		reflectPointer unsafe.Pointer
 		netConn        net.Conn
+		xorRecords     *visionTLSRecords
 	)
-	for _, tlsCreator := range tlsRegistry {
-		loaded, netConn, reflectType, reflectPointer = tlsCreator(tlsConn)
-		if loaded {
-			break
+	if encryptedConn, isEncryptedConn := common.Cast[*encryption.CommonConn](conn); isEncryptedConn {
+		loaded = true
+		reflectType = reflect.TypeOf(encryptedConn).Elem()
+		reflectPointer = unsafe.Pointer(encryptedConn)
+		netConn = encryptedConn.Upstream().(net.Conn)
+		if _, isXorConn := netConn.(*encryption.XorConn); isXorConn {
+			xorRecords = &visionTLSRecords{}
+		}
+	} else {
+		for _, tlsCreator := range tlsRegistry {
+			loaded, netConn, reflectType, reflectPointer = tlsCreator(tlsConn)
+			if loaded {
+				break
+			}
 		}
 	}
 	if !loaded {
@@ -100,13 +114,14 @@ func NewVisionConn(conn net.Conn, tlsConn net.Conn, userUUID [16]byte, logger lo
 	input, _ := reflectType.FieldByName("input")
 	rawInput, _ := reflectType.FieldByName("rawInput")
 	return &VisionConn{
-		Conn:     conn,
-		reader:   bufio.NewChunkReader(conn, xrayChunkSize),
-		writer:   bufio.NewVectorisedWriter(conn),
-		input:    (*bytes.Reader)(unsafe.Add(reflectPointer, input.Offset)),
-		rawInput: (*bytes.Buffer)(unsafe.Add(reflectPointer, rawInput.Offset)),
-		netConn:  netConn,
-		logger:   logger,
+		Conn:       conn,
+		reader:     bufio.NewChunkReader(conn, xrayChunkSize),
+		writer:     bufio.NewVectorisedWriter(conn),
+		input:      (*bytes.Reader)(unsafe.Add(reflectPointer, input.Offset)),
+		rawInput:   (*bytes.Buffer)(unsafe.Add(reflectPointer, rawInput.Offset)),
+		netConn:    netConn,
+		xorRecords: xorRecords,
+		logger:     logger,
 
 		userUUID:               userUUID,
 		numberOfPacketToFilter: 8,
@@ -256,6 +271,7 @@ func (c *VisionConn) Write(p []byte) (n int, err error) {
 	numberOfPacketToFilter := c.numberOfPacketToFilter
 	c.filterAccess.Unlock()
 	if c.isPadding {
+		atRecordBoundary := c.xorRecords != nil && c.xorRecords.advance(p)
 		inputLen := len(p)
 		buffers := reshapeBuffer(p)
 		var (
@@ -264,23 +280,31 @@ func (c *VisionConn) Write(p []byte) (n int, err error) {
 			endPadding     bool
 		)
 		for i, buffer := range buffers {
-			if isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) {
-				var command byte = commandPaddingEnd
-				if enableXTLS {
-					switchToDirect = true
-					specIndex = i
+			command := commandPaddingContinue
+			switch {
+			case c.xorRecords != nil && enableXTLS:
+				// XOR masks record headers, so direct writes must start at a TLS
+				// record boundary. Keep the entire current write in Vision.
+				if atRecordBoundary && i == len(buffers)-1 {
 					command = commandPaddingDirect
-				} else {
-					endPadding = true
 				}
-				buffers[i] = c.padding(buffer, command, isTLS)
+			case isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)):
+				command = commandPaddingEnd
+				if enableXTLS {
+					command = commandPaddingDirect
+				}
+			case !isTLS12orAbove && numberOfPacketToFilter <= 1:
+				command = commandPaddingEnd
+			}
+			buffers[i] = c.padding(buffer, command, isTLS)
+			if command == commandPaddingDirect {
+				switchToDirect = true
+				specIndex = i
 				break
-			} else if !isTLS12orAbove && numberOfPacketToFilter <= 1 {
+			} else if command == commandPaddingEnd {
 				endPadding = true
-				buffers[i] = c.padding(buffer, commandPaddingEnd, isTLS)
 				break
 			}
-			buffers[i] = c.padding(buffer, commandPaddingContinue, isTLS)
 		}
 		if switchToDirect {
 			c.directWrite.Store(true)
@@ -317,6 +341,43 @@ func (c *VisionConn) Write(p []byte) (n int, err error) {
 	} else {
 		return c.Conn.Write(p)
 	}
+}
+
+type visionTLSRecords struct {
+	header    [5]byte
+	headerLen int
+	remaining int
+	appData   bool
+	invalid   bool
+}
+
+// advance reports whether the write ends at a TLS application record boundary.
+func (r *visionTLSRecords) advance(p []byte) bool {
+	if r.invalid || len(p) == 0 {
+		return false
+	}
+	for len(p) > 0 {
+		if r.remaining > 0 {
+			consumed := min(r.remaining, len(p))
+			r.remaining -= consumed
+			p = p[consumed:]
+			continue
+		}
+		copied := copy(r.header[r.headerLen:], p)
+		r.headerLen += copied
+		p = p[copied:]
+		if r.headerLen < len(r.header) {
+			break
+		}
+		if r.header[0] < 20 || r.header[0] > 23 || r.header[1] != 3 || r.header[2] > 3 {
+			r.invalid = true
+			return false
+		}
+		r.appData = bytes.Equal(r.header[:3], tlsApplicationDataStart)
+		r.remaining = int(binary.BigEndian.Uint16(r.header[3:]))
+		r.headerLen = 0
+	}
+	return r.headerLen == 0 && r.remaining == 0 && r.appData
 }
 
 func (c *VisionConn) filterTLS(buffers [][]byte) {
